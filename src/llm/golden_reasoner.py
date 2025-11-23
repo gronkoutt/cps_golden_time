@@ -134,15 +134,50 @@ def _score_rule(query_tokens: List[str], rule_text: str) -> int:
     return len(qset & rset)
 
 
+def _shorten_text(text: str, max_chars: int = 220) -> str:
+    """
+    정책 원문이 너무 길 때, 액션용으로 짧게 잘라주는 함수.
+    - 개행 제거
+    - 문장 경계(., ?, !, 。, ？, ！, ．) 기준으로 첫 문장을 우선 사용
+    - 그래도 너무 길면 max_chars 기준으로 자르고 '...' 붙임
+    """
+    if not text:
+        return text
+
+    t = text.replace("\n", " ").strip()
+
+    if len(t) <= max_chars:
+        return t
+
+    # 문장 경계 기호 기준으로 첫 문장 우선
+    sentence_delims = ["。", "．", ".", "?", "？", "!", "！"]
+    cut_pos = len(t)
+    for d in sentence_delims:
+        idx = t.find(d)
+        if 0 < idx <= max_chars:
+            cut_pos = min(cut_pos, idx + 1)  # 구두점 포함
+    if cut_pos < len(t):
+        t = t[:cut_pos].strip()
+
+    # 그래도 너무 길면 강제 자르기
+    if len(t) > max_chars:
+        t = t[:max_chars].rstrip() + "..."
+
+    return t
+
+
 def retrieve_relevant_rules(
     citizen_msg: str,
     state_desc: str,
     layer: str,
     top_k: int = 8,
     allowed_sources: Optional[List[str]] = None,
+    preferred_lang: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Returns top_k rules sorted by a simple token-overlap score.
+    - preferred_lang: 시민 언어 코드 (예: 'en', 'ko', 'ja')를 받아
+      동일 언어 정책에 가산점을 줌 + no-overlap fallback 시 동일 언어 우선.
     """
     rules = _load_policies(layer)
     if allowed_sources:
@@ -152,14 +187,31 @@ def retrieve_relevant_rules(
     query = f"{citizen_msg}\n{state_desc}"
     q_tokens = _tokenize_for_score(query)
 
-    scored: List[Tuple[int, Dict[str, Any]]] = []
+    base_lang = None
+    if preferred_lang:
+        base_lang = preferred_lang[:2]
+
+    scored: List[Tuple[float, Dict[str, Any]]] = []
     for r in rules:
-        s = _score_rule(q_tokens, r["text"])
-        if s > 0:
-            scored.append((s, r))
+        s = float(_score_rule(q_tokens, r["text"]))
+        if s <= 0:
+            continue
+
+        # 시민 언어와 같은 언어 정책이면 가산점
+        r_lang = str(r.get("lang", ""))
+        if base_lang and r_lang.startswith(base_lang):
+            s += 1.0
+
+        scored.append((s, r))
 
     if not scored:
-        # no lexical overlap → just return first top_k
+        # no lexical overlap → 시민 언어와 같은 정책이 있으면 그쪽을 우선
+        target_rules = rules
+        if base_lang:
+            same_lang_rules = [r for r in rules if str(r.get("lang", "")).startswith(base_lang)]
+            if same_lang_rules:
+                target_rules = same_lang_rules
+
         return [
             {
                 "id": r["id"],
@@ -170,7 +222,7 @@ def retrieve_relevant_rules(
                 "score": 0.0,
                 "text": r["text"],
             }
-            for r in rules[:top_k]
+            for r in target_rules[:top_k]
         ]
 
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -257,8 +309,7 @@ def _build_prompt(
     polylines = []
     for r in relevant_rules:
         t = r["text"].replace("\n", " ")
-        if len(t) > 220:
-            t = t[:220].rstrip() + "..."
+        t = _shorten_text(t, max_chars=220)
         polylines.append(f"- [{r['id']}] {t}")
     policies_block = "\n".join(polylines) if polylines else "(no policies found)"
 
@@ -319,6 +370,8 @@ def _parse_actions_from_output(
       - language filter (line 언어가 citizen 언어와 다르면 버림)
       - simple unsafe pattern filter (엘리베이터 등)
     """
+    from langdetect import detect as _detect
+
     actions: List[Dict[str, Any]] = []
     layer = layer.upper()
     mode = mode.lower()
@@ -344,7 +397,7 @@ def _parse_actions_from_output(
 
         # Language filter (best-effort)
         try:
-            detected = detect(line)
+            detected = _detect(line)
         except Exception:
             detected = base_lang
         if detected[:2] != base_lang:
@@ -389,8 +442,12 @@ def generate_recommended_actions(
     High-level API:
     - Detect citizen language
     - Retrieve relevant policies
-    - Call local LLM to generate actions
+    - (옵션) Local LLM으로 행동지침 생성
     - Parse actions into structured list
+
+    use_local_llm=False 인 경우:
+    - LLM을 전혀 호출하지 않고,
+    - retrieval 결과를 바로 action 리스트로 변환한다 (빠르고, deterministic).
     """
     # Language detection (best-effort)
     try:
@@ -406,43 +463,77 @@ def generate_recommended_actions(
         layer=layer,
         top_k=top_k_rules,
         allowed_sources=allowed_sources,
+        preferred_lang=lang,
     )
 
     raw_actions_text = ""
-    full_text = ""
+    actions: List[Dict[str, Any]] = []
 
-    if use_local_llm:
-        tokenizer, model, device = _load_local_model()
-        prompt = _build_prompt(
-            citizen_msg=citizen_msg,
-            state_desc=state_desc,
-            relevant_rules=relevant,
-            layer=layer,
-            mode=mode,
-            lang_code=lang,
-        )
-
-        inputs = tokenizer(
-            prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=2048,
-        )
-        inputs = {k: v.to(device) for k, v in inputs.items()}
-
-        with torch.no_grad():
-            output_ids = model.generate(
-                **inputs,
-                max_new_tokens=256,
+    # --------------------------------------------------------
+    # 1) 빠른 경로: LLM 사용하지 않음 → retrieval 결과를 바로 action으로
+    # --------------------------------------------------------
+    if not use_local_llm:
+        for r in relevant[: min(top_k_rules, 5)]:
+            text = r.get("text", "").strip()
+            if not text:
+                continue
+            short = _shorten_text(text, max_chars=220)
+            actions.append(
+                {
+                    "layer": layer.upper(),
+                    "mode": mode.lower(),
+                    "lang": r.get("lang", lang),
+                    "text": f"[{r['id']}] {short}",
+                    "policies": [r["id"]],
+                }
             )
 
-        full_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+        result: Dict[str, Any] = {
+            "state": state_desc,
+            "citizen": citizen_msg,
+            "layer": layer,
+            "mode": mode,
+            "lang": lang,
+            "relevant_rules": relevant,
+            "raw_llm_output": raw_actions_text,
+            "actions": actions,
+        }
+        return result
 
-        # 프롬프트 에코 제거: prompt 이후 부분만 추출
-        if prompt in full_text:
-            raw_actions_text = full_text.split(prompt, 1)[1].strip()
-        else:
-            raw_actions_text = full_text.strip()
+    # --------------------------------------------------------
+    # 2) LLM 사용 경로 (느리지만 자연어 행동지침 생성)
+    # --------------------------------------------------------
+    tokenizer, model, device = _load_local_model()
+    prompt = _build_prompt(
+        citizen_msg=citizen_msg,
+        state_desc=state_desc,
+        relevant_rules=relevant,
+        layer=layer,
+        mode=mode,
+        lang_code=lang,
+    )
+
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=2048,
+    )
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=256,
+        )
+
+    full_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+
+    # 프롬프트 에코 제거: prompt 이후 부분만 추출
+    if prompt in full_text:
+        raw_actions_text = full_text.split(prompt, 1)[1].strip()
+    else:
+        raw_actions_text = full_text.strip()
 
     actions = _parse_actions_from_output(
         raw_output=raw_actions_text,
